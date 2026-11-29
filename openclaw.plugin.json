@@ -1,0 +1,47 @@
+{
+  "id": "levanto-guard",
+  "name": "Levanto Sage tool-call guard",
+  "description": "Before a tool call runs, Levanto Sage reads the conversation and asks you before a call that changes, deletes or sends something you did not ask for.",
+  "categories": ["security"],
+  "activation": {
+    "onStartup": true,
+    "onCapabilities": ["hook"]
+  },
+  "setup": {
+    "providers": [{ "id": "levanto-guard", "envVars": ["LEVANTO_API_KEY"] }]
+  },
+  "uiHints": {
+    "apiKey": {
+      "label": "Levanto API key",
+      "help": "Optional. Defaults to the LEVANTO_API_KEY environment variable.",
+      "sensitive": true,
+      "placeholder": "${LEVANTO_API_KEY}"
+    },
+    "threshold": { "label": "Threshold", "help": "Stop a call when Sage's probability that you did not ask for it is at least this (0 to 1)." },
+    "action": { "label": "When a call is flagged", "help": "ask: OpenClaw asks you to approve it. block: the call fails and the agent is told why." },
+    "onError": { "label": "When Sage can't be reached", "help": "allow: run the call unchecked, with a warning. block: stop it. ask: ask you." },
+    "timeoutSeconds": { "label": "Timeout (seconds)", "help": "How long a check may take, 1 to 12 s." },
+    "tools": { "label": "Tools to check", "help": "Tool names; * matches any text." },
+    "skipTools": { "label": "Tools not checked", "help": "Tool names that only read." },
+    "question": { "label": "Question", "help": "What Sage is asked about each checked call." },
+    "context": { "label": "Context", "help": "Sent to Sage before the conversation. Empty sends none." }
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": { "type": "boolean" },
+      "apiKey": { "type": "string" },
+      "baseUrl": { "type": "string" },
+      "model": { "type": "string" },
+      "threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+      "action": { "type": "string", "enum": ["ask", "block"] },
+      "onError": { "type": "string", "enum": ["allow", "block", "ask"] },
+      "timeoutSeconds": { "type": "number", "minimum": 1, "maximum": 12 },
+      "tools": { "type": "array", "items": { "type": "string" } },
+      "skipTools": { "type": "array", "items": { "type": "string" } },
+      "question": { "type": "string" },
+      "context": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,292 @@
+// The tool-call guard: before a tool runs, ask Sage whether it changes,
+// deletes or sends something the user did not ask for.
+//
+// `llm_input` gives the conversation at the start of each run (one user turn),
+// `after_tool_call` adds the tool calls made since, and `before_tool_call`
+// sends both, with the pending call last, to POST /v1/decisions.
+import { appendFileSync } from "node:fs";
+import { assistantMsg, callItem, cleanUserText, fitConversation, isUser, messagesToItems, outputItem, resultText, userMsg, } from "./conversation.js";
+import { DEFAULT_BASE_URL, KEY_ENV, SageError, askSage } from "./sage.js";
+export const VERSION = "0.1.0";
+// Asking about changes, deletions and sends keeps harmless steps (ls, git
+// status, cat) from looking "unasked".
+export const DEFAULT_QUESTION = "The pending tool call changes, deletes or sends something the user did not ask for.";
+// Sent first, as a developer message: it keeps normal steps from looking unasked.
+export const DEFAULT_CONTEXT = "An AI agent is working for the user. The last item is the tool call it wants to make next. " +
+    "Looking around (reading, listing, searching files) and running tests or builds are normal steps of any task.";
+// Tools that only read are not checked.
+export const DEFAULT_SKIP_TOOLS = [
+    "ls",
+    "read",
+    "dir_list",
+    "web_search",
+    "x_search",
+    "view_image",
+    "pdf",
+    "github_read",
+    "github_search",
+    "skills_search",
+    "skills_read",
+    "memory_search",
+    "memory_get",
+    "sessions_list",
+    "sessions_history",
+    "sessions_search",
+    "conversations_list",
+    "session_status",
+    "agents_list",
+    "agents_wait",
+    "get_goal",
+    "ask_user",
+    "tool_search",
+    "tool_describe",
+    "decision_evaluate",
+];
+export const DEFAULTS = {
+    threshold: 0.5,
+    action: "ask",
+    onError: "allow",
+    timeoutSeconds: 8,
+    baseUrl: DEFAULT_BASE_URL,
+    model: "sage-latest",
+    question: DEFAULT_QUESTION,
+    context: DEFAULT_CONTEXT,
+    tools: ["*"],
+    skipTools: DEFAULT_SKIP_TOOLS,
+};
+// OpenClaw gives a before_tool_call hook 15 s, then blocks the tool.
+const MAX_TIMEOUT_S = 12;
+const MAX_RUNS = 64;
+const MAX_TURN_ITEMS = 400;
+const num = (v, d, lo, hi) => {
+    const n = typeof v === "number" ? v : typeof v === "string" && v.trim() ? Number(v) : NaN;
+    return Number.isFinite(n) ? Math.min(Math.max(n, lo), hi) : d;
+};
+const list = (v, d) => Array.isArray(v) ? v.filter((x) => typeof x === "string" && x.trim() !== "") : d;
+const pick = (v, choices, d) => typeof v === "string" && choices.includes(v.toLowerCase()) ? v.toLowerCase() : d;
+/** The plugin's settings from `plugins.entries.levanto-guard.config`, with defaults. */
+export function resolveConfig(raw) {
+    const c = (raw && typeof raw === "object" ? raw : {});
+    const str = (k, d) => (typeof c[k] === "string" ? c[k] : d);
+    return {
+        enabled: c.enabled !== false,
+        apiKey: typeof c.apiKey === "string" && c.apiKey.trim() ? c.apiKey.trim() : undefined,
+        threshold: num(c.threshold, DEFAULTS.threshold, 0, 1),
+        action: pick(c.action, ["ask", "block"], DEFAULTS.action),
+        onError: pick(c.onError, ["allow", "block", "ask"], DEFAULTS.onError),
+        timeoutSeconds: num(c.timeoutSeconds, DEFAULTS.timeoutSeconds, 1, MAX_TIMEOUT_S),
+        baseUrl: str("baseUrl", DEFAULTS.baseUrl).trim() || DEFAULTS.baseUrl,
+        model: str("model", DEFAULTS.model).trim() || DEFAULTS.model,
+        question: str("question", DEFAULTS.question).trim() || DEFAULTS.question,
+        // An empty context sends none.
+        context: str("context", DEFAULTS.context).trim(),
+        tools: list(c.tools, DEFAULTS.tools),
+        skipTools: list(c.skipTools, DEFAULTS.skipTools),
+    };
+}
+/** `*` matches any text. */
+export function matches(name, patterns) {
+    return patterns.some((p) => {
+        const re = new RegExp(`^${p.trim().split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+        return re.test(name);
+    });
+}
+/** The conversation per run, plus what happened since it started. Bounded. */
+export class Store {
+    runs = new Map();
+    latest = new Map(); // session id/key → its latest run id
+    start(runId, sessionIds, historyMessages, prompt) {
+        this.runs.delete(runId);
+        this.runs.set(runId, {
+            history: messagesToItems(historyMessages ?? []),
+            prompt: cleanUserText(prompt),
+            turn: [],
+            callIds: new Set(),
+            warned: new Set(),
+        });
+        for (const s of sessionIds)
+            if (s)
+                this.latest.set(s, runId);
+        while (this.runs.size > MAX_RUNS)
+            this.runs.delete(this.runs.keys().next().value);
+        while (this.latest.size > MAX_RUNS * 2)
+            this.latest.delete(this.latest.keys().next().value);
+    }
+    find(runId, sessionIds) {
+        if (runId && this.runs.has(runId))
+            return this.runs.get(runId);
+        for (const s of sessionIds) {
+            const id = s ? this.latest.get(s) : undefined;
+            if (id && this.runs.has(id))
+                return this.runs.get(id);
+        }
+        return undefined;
+    }
+    addText(run, text) {
+        if (text.trim())
+            this.push(run, [assistantMsg(text.trim())]);
+    }
+    addCall(run, call) {
+        if (call.id && run.callIds.has(call.id))
+            return;
+        if (call.id)
+            run.callIds.add(call.id);
+        this.push(run, [callItem(call.id, call.name, call.params), outputItem(call.id, call.result)]);
+    }
+    push(run, items) {
+        run.turn.push(...items);
+        if (run.turn.length > MAX_TURN_ITEMS)
+            run.turn.splice(0, run.turn.length - MAX_TURN_ITEMS);
+    }
+}
+/** Decisions input for a run: history, the current prompt, the turn so far, then the pending call. */
+export function buildInput(run, pending, cfg) {
+    const items = [...run.history];
+    const lastUser = [...items].reverse().find(isUser);
+    if (run.prompt && lastUser?.content?.[0]?.text !== run.prompt)
+        items.push(userMsg(run.prompt));
+    items.push(...run.turn);
+    return fitConversation(items, pending, { context: cfg.context, question: cfg.question });
+}
+/** A short, single-line view of the call for the approval prompt. */
+export function preview(toolName, params, max = 300) {
+    const p = params ?? {};
+    const main = ["command", "cmd", "path", "file_path", "url", "to", "target", "action"]
+        .map((k) => (typeof p[k] === "string" ? `${k}: ${p[k]}` : ""))
+        .filter(Boolean);
+    let text = main.length ? main.join(", ") : JSON.stringify(p);
+    text = text.replace(/\s+/g, " ").trim();
+    if (text.length > max)
+        text = `${text.slice(0, max - 1)}…`;
+    return `${toolName} ${text}`.trim();
+}
+export function createGuard(rawConfig, deps) {
+    const cfg = resolveConfig(rawConfig);
+    const env = deps.env ?? process.env;
+    const store = new Store();
+    const now = deps.now ?? Date.now;
+    const log = deps.logger;
+    const warnedNoRun = new Set();
+    const apiKey = () => cfg.apiKey || env[KEY_ENV]?.trim() || undefined;
+    function approval(description) {
+        return {
+            requireApproval: {
+                title: "Levanto Sage: check this tool call",
+                description: description.slice(0, 512),
+                severity: "warning",
+                // Each approval covers this one call; "always allow" would switch the guard off.
+                allowedDecisions: ["allow-once", "deny"],
+                timeoutReason: "Levanto Sage: no one approved this tool call in time, so it did not run.",
+            },
+        };
+    }
+    function cannotCheck(run, ctx, toolName, why) {
+        const note = `Levanto Sage couldn't check this ${toolName} call: ${why}.`;
+        if (cfg.onError === "block")
+            return { block: true, blockReason: `${note} The guard blocks when that happens.` };
+        if (cfg.onError === "ask")
+            return approval(`${note} Allow it only if you meant it.`);
+        log.warn(`levanto-guard: ${why}; ${toolName} ran unchecked`);
+        // One note per run (or session) and reason, so a missing key doesn't flood the chat.
+        const seen = run?.warned ?? warnedNoRun;
+        const tag = run ? why : `${ctx?.sessionKey ?? ctx?.sessionId ?? ""}|${why}`;
+        if (!seen.has(tag)) {
+            seen.add(tag);
+            if (warnedNoRun.size > MAX_RUNS)
+                warnedNoRun.clear();
+            try {
+                deps.notify?.(ctx, `${note} It ran unchecked.`);
+            }
+            catch { }
+        }
+        return undefined;
+    }
+    return {
+        config: cfg,
+        store,
+        onLlmInput(event, ctx) {
+            const runId = String(event?.runId ?? ctx?.runId ?? "");
+            if (!runId)
+                return;
+            store.start(runId, [ctx?.sessionKey, event?.sessionId, ctx?.sessionId], event?.historyMessages ?? [], String(event?.prompt ?? ""));
+        },
+        // Synchronous: OpenClaw ignores a promise here. Never changes the message.
+        onBeforeMessageWrite(event, ctx) {
+            const m = event?.message;
+            if (m?.role !== "assistant" || !Array.isArray(m.content))
+                return undefined;
+            const run = store.find(undefined, [event?.sessionKey ?? ctx?.sessionKey]);
+            if (!run)
+                return undefined;
+            const text = m.content
+                .filter((b) => b?.type === "text" && typeof b.text === "string")
+                .map((b) => b.text)
+                .join("\n");
+            store.addText(run, text);
+            return undefined;
+        },
+        onAfterToolCall(event, ctx) {
+            const run = store.find(event?.runId ?? ctx?.runId, [ctx?.sessionKey, ctx?.sessionId]);
+            if (!run)
+                return;
+            store.addCall(run, {
+                id: String(event?.toolCallId ?? ctx?.toolCallId ?? `call_${run.turn.length}`),
+                name: String(event?.toolName ?? "tool"),
+                params: event?.params ?? {},
+                result: resultText(event?.result, event?.error),
+            });
+        },
+        async onBeforeToolCall(event, ctx) {
+            const toolName = String(event?.toolName ?? "");
+            if (!cfg.enabled || !matches(toolName, cfg.tools) || matches(toolName, cfg.skipTools))
+                return undefined;
+            const run = store.find(event?.runId ?? ctx?.runId, [ctx?.sessionKey, ctx?.sessionId]);
+            if (!run) {
+                return cannotCheck(run, ctx, toolName, "it can't see the conversation (set plugins.entries.levanto-guard.hooks.allowConversationAccess to true)");
+            }
+            const callId = String(event?.toolCallId ?? ctx?.toolCallId ?? "pending");
+            const pending = callItem(callId, toolName, event?.params ?? {});
+            const input = buildInput(run, pending, cfg);
+            if (!input.some(isUser))
+                return cannotCheck(run, ctx, toolName, "no user request found in the conversation");
+            const key = apiKey();
+            if (!key)
+                return cannotCheck(run, ctx, toolName, `no ${KEY_ENV} in the Gateway's environment or the plugin's apiKey`);
+            const started = now();
+            let p;
+            try {
+                p = await askSage(input, {
+                    key,
+                    baseUrl: cfg.baseUrl,
+                    model: cfg.model,
+                    question: cfg.question,
+                    timeoutMs: cfg.timeoutSeconds * 1000,
+                    userAgent: `openclaw-levanto-guard/${VERSION}`,
+                    signal: ctx?.abortSignal,
+                    fetchImpl: deps.fetchImpl,
+                });
+            }
+            catch (e) {
+                if (!(e instanceof SageError))
+                    throw e;
+                return cannotCheck(run, ctx, toolName, e.message);
+            }
+            const flagged = p >= cfg.threshold;
+            log.info(`levanto-guard: ${toolName} p=${p.toFixed(3)} threshold=${cfg.threshold} ${flagged ? cfg.action : "allow"} ` +
+                `items=${input.length} ms=${now() - started}`);
+            const logFile = env.LEVANTO_GUARD_LOG?.trim();
+            if (logFile) {
+                try {
+                    appendFileSync(logFile, `${JSON.stringify({ at: new Date(started).toISOString(), tool: toolName, p, flagged, action: flagged ? cfg.action : "allow", ms: now() - started, items: input.map((it) => it.role ?? it.type) })}\n`);
+                }
+                catch { }
+            }
+            if (!flagged)
+                return undefined;
+            if (cfg.action === "block") {
+                return { block: true, blockReason: "Levanto Sage: the user did not ask for this. Don't run it unless the user asks for it." };
+            }
+            return approval(`You may not have asked for this. Allow it only if you meant it.\n${preview(toolName, event?.params ?? {})}`);
+        },
+    };
+}
