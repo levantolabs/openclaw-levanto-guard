@@ -1,8 +1,7 @@
 {
-  "name": "openclaw-levanto-guard",
-  "version": "0.1.0",
-  "private": true,
-  "description": "OpenClaw plugin: Levanto Sage checks each tool call against the conversation and asks you before one you did not ask for.",
+  "name": "@levanto/openclaw-guard",
+  "version": "0.2.0",
+  "description": "OpenClaw plugin: Levanto Sage asks you before a tool call you did not ask for, and gives the agent sage_decide and sage_extract.",
   "license": "MIT",
   "author": "Levanto",
   "homepage": "https://github.com/levantolabs/openclaw-levanto-guard",
@@ -10,9 +9,21 @@
     "type": "git",
     "url": "git+https://github.com/levantolabs/openclaw-levanto-guard.git"
   },
-  "keywords": ["openclaw", "openclaw-plugin", "levanto", "sage", "guardrails", "prompt-injection"],
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "levanto",
+    "sage",
+    "guardrails",
+    "prompt-injection",
+    "extraction",
+    "classification"
+  ],
   "type": "module",
-  "files": ["dist/", "openclaw.plugin.json", "README.md", "LICENSE"],
+  "files": [
+    "dist/",
+    "openclaw.plugin.json"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node --test test/*.test.ts",
@@ -22,7 +33,9 @@
     "openclaw": ">=2026.11.10"
   },
   "peerDependenciesMeta": {
-    "openclaw": { "optional": true }
+    "openclaw": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
@@ -32,7 +45,9 @@
     "node": ">=24.22.1"
   },
   "openclaw": {
-    "extensions": ["./dist/index.js"],
+    "extensions": [
+      "./dist/index.js"
+    ],
     "compat": {
       "pluginApi": ">=2026.11.10",
       "minGatewayVersion": "2026.11.10"
@@ -40,5 +55,8 @@
     "build": {
       "openclawVersion": "2026.11.11"
     }
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

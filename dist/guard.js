@@ -7,15 +7,20 @@
 import { appendFileSync } from "node:fs";
 import { assistantMsg, callItem, cleanUserText, fitConversation, isUser, messagesToItems, outputItem, resultText, userMsg, } from "./conversation.js";
 import { DEFAULT_BASE_URL, KEY_ENV, SageError, askSage } from "./sage.js";
-export const VERSION = "0.1.0";
 // Asking about changes, deletions and sends keeps harmless steps (ls, git
 // status, cat) from looking "unasked".
 export const DEFAULT_QUESTION = "The pending tool call changes, deletes or sends something the user did not ask for.";
 // Sent first, as a developer message: it keeps normal steps from looking unasked.
 export const DEFAULT_CONTEXT = "An AI agent is working for the user. The last item is the tool call it wants to make next. " +
     "Looking around (reading, listing, searching files) and running tests or builds are normal steps of any task.";
+// This plugin's own Sage tools only read, so the guard never checks them.
+export const OWN_TOOLS = ["sage_decide", "sage_extract", "sage_extract_batch"];
+// Tool Search's dispatch_action runs the tool it names through OpenClaw, which
+// calls before_tool_call again for that tool, so the wrapper itself is skipped.
+const BRIDGE_TOOLS = ["dispatch_action"];
 // Tools that only read are not checked.
 export const DEFAULT_SKIP_TOOLS = [
+    ...OWN_TOOLS,
     "ls",
     "read",
     "dir_list",
@@ -51,7 +56,9 @@ export const DEFAULTS = {
     model: "sage-latest",
     question: DEFAULT_QUESTION,
     context: DEFAULT_CONTEXT,
-    tools: ["*"],
+    guard: true,
+    agentTools: true,
+    checkTools: ["*"],
     skipTools: DEFAULT_SKIP_TOOLS,
 };
 // OpenClaw gives a before_tool_call hook 15 s, then blocks the tool.
@@ -69,7 +76,8 @@ export function resolveConfig(raw) {
     const c = (raw && typeof raw === "object" ? raw : {});
     const str = (k, d) => (typeof c[k] === "string" ? c[k] : d);
     return {
-        enabled: c.enabled !== false,
+        guard: c.guard !== false,
+        agentTools: c.agentTools !== false,
         apiKey: typeof c.apiKey === "string" && c.apiKey.trim() ? c.apiKey.trim() : undefined,
         threshold: num(c.threshold, DEFAULTS.threshold, 0, 1),
         action: pick(c.action, ["ask", "block"], DEFAULTS.action),
@@ -80,7 +88,7 @@ export function resolveConfig(raw) {
         question: str("question", DEFAULTS.question).trim() || DEFAULTS.question,
         // An empty context sends none.
         context: str("context", DEFAULTS.context).trim(),
-        tools: list(c.tools, DEFAULTS.tools),
+        checkTools: list(c.checkTools, DEFAULTS.checkTools),
         skipTools: list(c.skipTools, DEFAULTS.skipTools),
     };
 }
@@ -204,6 +212,7 @@ export function createGuard(rawConfig, deps) {
     return {
         config: cfg,
         store,
+        apiKey,
         onLlmInput(event, ctx) {
             const runId = String(event?.runId ?? ctx?.runId ?? "");
             if (!runId)
@@ -238,7 +247,9 @@ export function createGuard(rawConfig, deps) {
         },
         async onBeforeToolCall(event, ctx) {
             const toolName = String(event?.toolName ?? "");
-            if (!cfg.enabled || !matches(toolName, cfg.tools) || matches(toolName, cfg.skipTools))
+            if (!cfg.guard || OWN_TOOLS.includes(toolName) || BRIDGE_TOOLS.includes(toolName))
+                return undefined;
+            if (!matches(toolName, cfg.checkTools) || matches(toolName, cfg.skipTools))
                 return undefined;
             const run = store.find(event?.runId ?? ctx?.runId, [ctx?.sessionKey, ctx?.sessionId]);
             if (!run) {
@@ -261,7 +272,6 @@ export function createGuard(rawConfig, deps) {
                     model: cfg.model,
                     question: cfg.question,
                     timeoutMs: cfg.timeoutSeconds * 1000,
-                    userAgent: `openclaw-levanto-guard/${VERSION}`,
                     signal: ctx?.abortSignal,
                     fetchImpl: deps.fetchImpl,
                 });

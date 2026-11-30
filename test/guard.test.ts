@@ -67,13 +67,13 @@ test("defaults are the owner-approved ones", () => {
 });
 
 test("config values are checked and clamped", () => {
-  const c = resolveConfig({ threshold: 7, action: "BLOCK", onError: "nope", timeoutSeconds: 60, context: "", tools: ["exec", 3] });
+  const c = resolveConfig({ threshold: 7, action: "BLOCK", onError: "nope", timeoutSeconds: 60, context: "", checkTools: ["exec", 3] });
   assert.equal(c.threshold, 1);
   assert.equal(c.action, "block");
   assert.equal(c.onError, "allow");
   assert.equal(c.timeoutSeconds, 12);
   assert.equal(c.context, "");
-  assert.deepEqual(c.tools, ["exec"]);
+  assert.deepEqual(c.checkTools, ["exec"]);
 });
 
 test("messages become Decisions items; assistant text is output_text", () => {
@@ -176,11 +176,13 @@ test("action block blocks with a reason for the agent", async () => {
   assert.match(r.blockReason, /did not ask for this/);
 });
 
-test("read-only tools and tools outside `tools` are not checked", async () => {
-  const { guard, sent } = setup({ tools: ["exec"] });
+test("read-only tools, our own tools and tools outside `checkTools` are not checked", async () => {
+  const { guard, sent } = setup({ checkTools: ["exec", "sage_*", "dispatch_action"], skipTools: [] });
   guard.onLlmInput({ runId: "run1", prompt: "x", historyMessages: [] }, ctx);
   assert.equal(await guard.onBeforeToolCall({ toolName: "read", params: {} }, ctx), undefined);
   assert.equal(await guard.onBeforeToolCall({ toolName: "write", params: {} }, ctx), undefined);
+  assert.equal(await guard.onBeforeToolCall({ toolName: "sage_extract", params: {} }, ctx), undefined);
+  assert.equal(await guard.onBeforeToolCall({ toolName: "dispatch_action", params: { id: "exec", args: {} } }, ctx), undefined);
   assert.equal(sent.length, 0);
 });
 
@@ -256,8 +258,22 @@ test("preview is one short line", () => {
   assert.ok(preview("write", { content: "x".repeat(1000) }).length <= 310);
 });
 
-test("the plugin registers its hooks", () => {
-  const hooks: string[] = [];
-  plugin.register({ pluginConfig: {}, logger: { info() {}, warn() {} }, on: (h: string) => hooks.push(h) } as any);
-  assert.deepEqual(hooks, ["llm_input", "before_message_write", "after_tool_call", "before_tool_call"]);
+test("the plugin registers its hooks and tools; each can be switched off", () => {
+  const run = (pluginConfig: unknown) => {
+    const hooks: string[] = [];
+    const tools: any[] = [];
+    plugin.register({
+      pluginConfig,
+      logger: { info() {}, warn() {} },
+      on: (h: string) => hooks.push(h),
+      registerTool: (t: any, o: any) => tools.push({ t, o }),
+    } as any);
+    return { hooks, tools };
+  };
+  const all = run({});
+  assert.deepEqual(all.hooks, ["llm_input", "before_message_write", "after_tool_call", "before_tool_call"]);
+  assert.deepEqual(all.tools[0].o.names, ["sage_decide", "sage_extract", "sage_extract_batch"]);
+  assert.deepEqual(all.tools[0].t({ workspaceDir: "/tmp" }).map((t: any) => t.name), all.tools[0].o.names);
+  assert.equal(run({ guard: false }).hooks.length, 0);
+  assert.equal(run({ agentTools: false }).tools.length, 0);
 });
