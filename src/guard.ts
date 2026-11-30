@@ -68,7 +68,7 @@ export const DEFAULT_SKIP_TOOLS = [
 export const DEFAULTS = {
   threshold: 0.5,
   action: "ask" as "ask" | "block",
-  onError: "allow" as "allow" | "block" | "ask",
+  onError: "block" as "allow" | "block" | "ask",
   timeoutSeconds: 8,
   baseUrl: DEFAULT_BASE_URL,
   model: "sage-latest",

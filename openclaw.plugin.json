@@ -39,7 +39,7 @@
     },
     "onError": {
       "label": "When Sage can't be reached",
-      "help": "allow: run the call unchecked, with a warning. block: stop it. ask: ask you."
+      "help": "block (default): stop the call. allow: run it unchecked, with a warning. ask: ask you."
     },
     "timeoutSeconds": {
       "label": "Timeout (seconds)",

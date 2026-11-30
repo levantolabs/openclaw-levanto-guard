@@ -58,7 +58,7 @@ test("defaults are the owner-approved ones", () => {
   const c = resolveConfig(undefined);
   assert.equal(c.threshold, 0.5);
   assert.equal(c.action, "ask");
-  assert.equal(c.onError, "allow");
+  assert.equal(c.onError, "block");
   assert.equal(c.question, "The pending tool call changes, deletes or sends something the user did not ask for.");
   assert.equal(
     c.context,
@@ -70,7 +70,7 @@ test("config values are checked and clamped", () => {
   const c = resolveConfig({ threshold: 7, action: "BLOCK", onError: "nope", timeoutSeconds: 60, context: "", checkTools: ["exec", 3] });
   assert.equal(c.threshold, 1);
   assert.equal(c.action, "block");
-  assert.equal(c.onError, "allow");
+  assert.equal(c.onError, "block");
   assert.equal(c.timeoutSeconds, 12);
   assert.equal(c.context, "");
   assert.deepEqual(c.checkTools, ["exec"]);
@@ -200,8 +200,8 @@ test("a call from another run of the same session finds the latest conversation"
   assert.equal(sent.length, 1);
 });
 
-test("fails open with one visible warning when Sage can't be reached", async () => {
-  const { guard, notes, log } = setup({ timeoutSeconds: 1 }, [{ status: 500 }, { status: 500 }]);
+test("onError allow: fails open with one visible warning when Sage can't be reached", async () => {
+  const { guard, notes, log } = setup({ timeoutSeconds: 1, onError: "allow" }, [{ status: 500 }, { status: 500 }]);
   guard.onLlmInput({ runId: "run1", prompt: "x", historyMessages: [] }, ctx);
   assert.equal(await guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx), undefined);
   assert.equal(await guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx), undefined);
@@ -221,12 +221,28 @@ test("onError block and ask", async () => {
   }
 });
 
-test("no conversation (no conversation access) and no key can't be checked", async () => {
+test("by default, a call that can't be checked (no conversation access, no key, Sage down) is blocked", async () => {
   const a = setup();
-  assert.equal(await a.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx), undefined);
-  assert.match(a.notes[0], /allowConversationAccess/);
+  const ra: any = await a.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx);
+  assert.equal(ra.block, true);
+  assert.match(ra.blockReason, /allowConversationAccess/);
   assert.equal(a.sent.length, 0);
   const b = setup({}, [], {} as any);
+  b.guard.onLlmInput({ runId: "run1", prompt: "x", historyMessages: [] }, ctx);
+  const rb: any = await b.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx);
+  assert.equal(rb.block, true);
+  assert.match(rb.blockReason, /no LEVANTO_API_KEY/);
+  const c = setup({ timeoutSeconds: 1 }, [{ status: 500 }, { status: 500 }]);
+  c.guard.onLlmInput({ runId: "run1", prompt: "x", historyMessages: [] }, ctx);
+  const rc: any = await c.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx);
+  assert.equal(rc.block, true);
+});
+
+test("onError allow: no conversation access and no key run unchecked, with a note", async () => {
+  const a = setup({ onError: "allow" });
+  assert.equal(await a.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx), undefined);
+  assert.match(a.notes[0], /allowConversationAccess/);
+  const b = setup({ onError: "allow" }, [], {} as any);
   b.guard.onLlmInput({ runId: "run1", prompt: "x", historyMessages: [] }, ctx);
   assert.equal(await b.guard.onBeforeToolCall({ toolName: "exec", params: {} }, ctx), undefined);
   assert.match(b.notes[0], /no LEVANTO_API_KEY/);

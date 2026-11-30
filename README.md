@@ -44,7 +44,7 @@ Each approval covers one call: the prompt offers **Allow once** and **Deny**, ne
 
 Every tool is checked except those that only read (`read`, `ls`, `web_search`, `memory_search` and similar; see `skipTools`) and this plugin's own Sage tools. With Tool Search, the tool that `dispatch_action` runs is checked, not the wrapper. Each check takes about half a second.
 
-If Sage can't be reached (no key, a network error, a timeout), the call runs unchecked, the Gateway log says so, and a note is added to the conversation (the TUI shows it when it reloads the session). Set `onError` to change that.
+If Sage can't check a call (no key, a network error, a timeout, or conversation access not turned on), the guard blocks it and tells the agent why. Set `onError` to `allow` to run such calls unchecked instead, with a note in the conversation, or to `ask` to ask you.
 
 ## The tools
 
@@ -66,7 +66,7 @@ Under `plugins.entries.levanto-guard.config` in `openclaw.json`.
 | `agentTools` | `true` | Give the agent `sage_decide`, `sage_extract` and `sage_extract_batch`. |
 | `threshold` | `0.5` | Stop a call when Sage's probability that you did not ask for it is at least this. |
 | `action` | `ask` | `ask`: OpenClaw asks you to approve the call. `block`: the call fails and the agent is told to ask you first. |
-| `onError` | `allow` | When Sage can't be reached: `allow` runs the call unchecked, with a note; `block` stops it; `ask` asks you. |
+| `onError` | `block` | When Sage can't check a call: `block` stops it; `allow` runs it unchecked, with a note; `ask` asks you. |
 | `timeoutSeconds` | `8` | Seconds per check, at most 12 (OpenClaw stops waiting for the hook at 15). |
 | `checkTools` | `["*"]` | Tool names to check; `*` matches any text. |
 | `skipTools` | read-only tools | Tool names never checked. |
